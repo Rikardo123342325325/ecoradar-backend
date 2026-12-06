@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"strconv"
@@ -18,23 +21,25 @@ import (
 )
 
 // ==========================================
-// 1. ESTRUCTURAS ORIGINALES
+// 1. ESTRUCTURAS ORIGINALES Y DE SEGUIMIENTO
 // ==========================================
 
-// Estructura para LEER reportes (GET)
 type Reporte struct {
-	ID          int     `json:"id_reportes"`
-	Titulo      string  `json:"titulo"`
-	Descripcion string  `json:"descripcion"`
-	Latitud     float64 `json:"latitud"`
-	Longitud    float64 `json:"longitud"`
-	Estado      string  `json:"estado"`
-	Fotografia  string  `json:"fotografia"`
-	Categoria   string  `json:"categoria"`
-	Fecha       string  `json:"fecha"`
+	ID                 int     `json:"id_reportes"`
+	Titulo             string  `json:"titulo"`
+	Descripcion        string  `json:"descripcion"`
+	Latitud            float64 `json:"latitud"`
+	Longitud           float64 `json:"longitud"`
+	Estado             string  `json:"estado"`
+	Fotografia         string  `json:"fotografia"`
+	Categoria          string  `json:"categoria"`
+	Fecha              string  `json:"fecha"`
+	BrigadaAsignada    string  `json:"brigada_asignada"`
+	ComentarioBrigada  string  `json:"comentario_brigada"`
+	FotoEvidencia      string  `json:"foto_evidencia"`
+	FechaActualizacion string  `json:"fecha_actualizacion"`
 }
 
-// Estructura para CREAR reportes (POST)
 type NuevoReporte struct {
 	IdUsuario    int     `form:"id_usuario"`
 	IdCategorias int     `form:"id_categorias"`
@@ -44,7 +49,6 @@ type NuevoReporte struct {
 	Longitud     float64 `form:"longitud"`
 }
 
-// Estructura para recibir los datos del Login
 type LoginData struct {
 	Correo     string `json:"correo"`
 	Contrasena string `json:"contrasena"`
@@ -55,17 +59,34 @@ type EstadoUpdate struct {
 }
 
 // ==========================================
-// 2. NUEVAS ESTRUCTURAS (PANTALLAS DASHBOARD)
+// 2. ESTRUCTURAS DE DASHBOARD Y BRIGADAS
 // ==========================================
 
 type Brigada struct {
-	ID           int    `json:"id"`
-	Nombre       string `json:"nombre"`
-	Especialidad string `json:"especialidad"`
-	Ubicacion    string `json:"ubicacion"`
-	Tareas       int    `json:"tareas"`
-	Estado       string `json:"estado"`
-	Color        string `json:"color"`
+	ID             int    `json:"id"`
+	Nombre         string `json:"nombre"`
+	Dependencia    string `json:"dependencia"`
+	Especialidad   string `json:"especialidad"`
+	Responsable    string `json:"responsable"`
+	Telefono       string `json:"telefono"`
+	Correo         string `json:"correo"`
+	Ubicacion      string `json:"ubicacion"`
+	Tareas         string `json:"tareas"`
+	Estado         string `json:"estado"`
+	Color          string `json:"color"`
+	FotoBrigadista string `json:"foto_brigadista"`
+	Activo         int    `json:"activo"`
+	FechaBaja      string `json:"fecha_baja"`
+	MotivoBaja     string `json:"motivo_baja"`
+}
+
+type BrigadaLoginInput struct {
+	Correo   string `json:"correo"`
+	Password string `json:"password"`
+}
+
+type BajaBrigadaInput struct {
+	Motivo string `json:"motivo"`
 }
 
 type Alerta struct {
@@ -91,52 +112,68 @@ type UsuarioAdmin struct {
 	Estado string `json:"estado"`
 }
 
+// Utilidad para encriptar contraseñas sin paquetes externos
+func hashPassword(pass string) string {
+	sum := sha256.Sum256([]byte(pass))
+	return hex.EncodeToString(sum[:])
+}
+
+// Utilidad para subir archivos a Cloudinary
+func subirACloudinary(fileHeader *multipart.FileHeader, carpeta string) (string, error) {
+	openedFile, err := fileHeader.Open()
+	if err != nil {
+		return "", err
+	}
+	defer openedFile.Close()
+
+	cld, err := cloudinary.NewFromParams(
+		os.Getenv("CLOUDINARY_CLOUD_NAME"),
+		os.Getenv("CLOUDINARY_API_KEY"),
+		os.Getenv("CLOUDINARY_API_SECRET"),
+	)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := cld.Upload.Upload(context.Background(), openedFile, uploader.UploadParams{
+		Folder: carpeta,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	if resp.SecureURL != "" {
+		return resp.SecureURL, nil
+	}
+	return resp.URL, nil
+}
+
 // ==========================================
 // 3. MOTOR DEL SERVIDOR (MAIN)
 // ==========================================
 
 func main() {
-	// 1. Conexión a la BD en la Nube (Aiven)
 	dsn := "avnadmin:AVNS_z1CZB540pqCrdxWXGYB@tcp(ecoradar-bd-ricardoruiz-3eaf.k.aivencloud.com:27416)/defaultdb?parseTime=true&tls=skip-verify"
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		log.Fatal(err)
 	}
-	// Nos aseguramos de cerrar la BD al apagar el servidor
 	defer db.Close()
 
 	if err := db.Ping(); err != nil {
 		log.Fatal("Error conectando a la BD:", err)
 	}
 
-	// =========================================================================
-	// ✨ MAGIA PARA EVITAR QUE AIVEN CIERRE LA CONEXIÓN (POOL DE CONEXIONES)
-	// =========================================================================
-
-	// SetConnMaxLifetime establece la cantidad máxima de tiempo que una conexión puede ser reutilizada.
-	// Aiven suele cerrar las inactivas a los 5 minutos. Si le decimos a Go que las recicle cada 1 minuto,
-	// evitamos el error "invalid connection" o "connection reset by peer".
 	db.SetConnMaxLifetime(time.Minute * 1)
-
-	// SetMaxOpenConns establece el número máximo de conexiones abiertas a la base de datos.
-	// Ayuda a no saturar los límites de tu plan gratuito en Aiven.
 	db.SetMaxOpenConns(10)
-
-	// SetMaxIdleConns establece el número máximo de conexiones inactivas en el pool.
-	// Mantiene conexiones "calientes" para que la API responda rápido sin reconectar siempre.
 	db.SetMaxIdleConns(10)
-
-	// SetConnMaxIdleTime cierra las conexiones que llevan mucho tiempo sin hacer nada.
 	db.SetConnMaxIdleTime(time.Minute * 1)
 
-	// =========================================================================
-
-	// 2. Crear la carpeta "uploads" si no existe para guardar las fotos ahí
 	os.MkdirAll("uploads", os.ModePerm)
 
 	r := gin.Default()
 
-	// --- MAGIA DE CORS (PASAPORTE UNIVERSAL) ---
+	// CORS
 	r.Use(func(c *gin.Context) {
 		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
@@ -148,33 +185,34 @@ func main() {
 		}
 		c.Next()
 	})
-	// -------------------------------------------
 
-	// 3. Exponer la carpeta de fotos
 	r.Static("/uploads", "./uploads")
 
 	// RUTA GET: Verificar estado
 	r.GET("/api/status", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"mensaje": "API en línea y BD conectada establemente"})
 	})
-	// RUTA DELETE: Eliminar reporte permanentemente (depuración de spam)
+
+	// RUTA DELETE: Eliminar reporte permanentemente
 	r.DELETE("/api/reportes/:id", func(c *gin.Context) {
 		id := c.Param("id")
 		_, err := db.Exec("DELETE FROM tbreportes WHERE id_reportes = ?", id)
 		if err != nil {
-			log.Println("❌ Error al eliminar reporte:", err)
+			log.Println("Error al eliminar reporte:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"mensaje": "Reporte eliminado permanentemente"})
 	})
 
-	// RUTA GET: Obtener todos los reportes con su Categoría
+	// RUTA GET: Obtener todos los reportes con su Categoría y seguimiento de brigada
 	r.GET("/api/reportes", func(c *gin.Context) {
 		query := `
 			SELECT r.id_reportes, r.titulo, r.descripcion, r.latitud, r.longitud, 
 				   IFNULL(r.estado, 'Pendiente'), IFNULL(r.fotografia, ''), IFNULL(cat.nombre_categorias, 'General'),
-				   IFNULL(r.fecha_creacion, NOW()) -- <--- ESTO ES LO NUEVO
+				   IFNULL(r.fecha_creacion, NOW()),
+				   IFNULL(r.brigada_asignada, ''), IFNULL(r.comentario_brigada, ''),
+				   IFNULL(r.foto_evidencia, ''), IFNULL(CAST(r.fecha_actualizacion AS CHAR), '')
 			FROM tbreportes r
 			LEFT JOIN tbcategorias cat ON r.id_categorias = cat.id_categorias
 		`
@@ -188,8 +226,11 @@ func main() {
 		var reportes []Reporte
 		for rows.Next() {
 			var rep Reporte
-			// Agrégale &rep.Fecha justo antes del paréntesis de cierre:
-			if err := rows.Scan(&rep.ID, &rep.Titulo, &rep.Descripcion, &rep.Latitud, &rep.Longitud, &rep.Estado, &rep.Fotografia, &rep.Categoria, &rep.Fecha); err != nil {
+			if err := rows.Scan(
+				&rep.ID, &rep.Titulo, &rep.Descripcion, &rep.Latitud, &rep.Longitud,
+				&rep.Estado, &rep.Fotografia, &rep.Categoria, &rep.Fecha,
+				&rep.BrigadaAsignada, &rep.ComentarioBrigada, &rep.FotoEvidencia, &rep.FechaActualizacion,
+			); err != nil {
 				log.Println("Error leyendo fila:", err)
 				continue
 			}
@@ -198,10 +239,8 @@ func main() {
 		c.JSON(http.StatusOK, reportes)
 	})
 
-	// RUTA POST: Crear un nuevo reporte (Subiendo la foto a Cloudinary)
+	// RUTA POST: Crear un nuevo reporte (Ciudadano)
 	r.POST("/api/reportes", func(c *gin.Context) {
-		// Recibimos los datos del formulario (FormData)
-		// Convertimos a los tipos correctos para evitar errores en MySQL
 		idUsuario, _ := strconv.Atoi(c.PostForm("id_usuario"))
 		idCategorias, _ := strconv.Atoi(c.PostForm("id_categorias"))
 		titulo := c.PostForm("titulo")
@@ -209,56 +248,25 @@ func main() {
 		latitud, _ := strconv.ParseFloat(c.PostForm("latitud"), 64)
 		longitud, _ := strconv.ParseFloat(c.PostForm("longitud"), 64)
 
-		// --- FOTO: OPCIONAL ---
-		// Si viene foto la subimos a Cloudinary, si no, guardamos cadena vacía
 		urlFoto := ""
 		formFile, errFoto := c.FormFile("fotografia")
 		if errFoto == nil {
-			// Hay foto — abrirla y subirla a Cloudinary
-			openedFile, errOpen := formFile.Open()
-			if errOpen != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al leer el archivo"})
-				return
-			}
-			defer openedFile.Close()
-
-			cld, errCld := cloudinary.NewFromParams(
-				os.Getenv("CLOUDINARY_CLOUD_NAME"),
-				os.Getenv("CLOUDINARY_API_KEY"),
-				os.Getenv("CLOUDINARY_API_SECRET"),
-			)
-			if errCld != nil {
-				log.Println("❌ Error al conectar con Cloudinary:", errCld)
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Error de configuración de Cloudinary"})
-				return
-			}
-			ctx := context.Background()
-
-			resp, errUpload := cld.Upload.Upload(ctx, openedFile, uploader.UploadParams{
-				Folder: "ecoradar",
-			})
-			if errUpload != nil {
-				log.Println("❌ Error al subir a Cloudinary:", errUpload)
+			uploadedURL, errUp := subirACloudinary(formFile, "ecoradar")
+			if errUp != nil {
+				log.Println("Error al subir a Cloudinary:", errUp)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Falló la subida de imagen a la nube"})
 				return
 			}
-			urlFoto = resp.SecureURL
-			if urlFoto == "" {
-				urlFoto = resp.URL
-			}
-			log.Printf("✅ Foto subida. SecureURL: '%s' | URL: '%s' | PublicID: '%s'", resp.SecureURL, resp.URL, resp.PublicID)
-		} else {
-			log.Println("ℹ️ Reporte sin fotografía, se guarda sin imagen.")
+			urlFoto = uploadedURL
 		}
 
-		// --- INSERTAR EN BD ---
 		query := `
 			INSERT INTO tbreportes (id_usuario, id_categorias, titulo, descripcion, latitud, longitud, fotografia, estado, fecha_creacion)
 			VALUES (?, ?, ?, ?, ?, ?, ?, 'Pendiente', NOW())
 		`
 		_, err := db.Exec(query, idUsuario, idCategorias, titulo, descripcion, latitud, longitud, urlFoto)
 		if err != nil {
-			log.Println("❌ Error al guardar en MySQL:", err)
+			log.Println("Error al guardar en MySQL:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "No se pudo guardar el reporte en la base de datos"})
 			return
 		}
@@ -266,7 +274,7 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"mensaje": "Reporte creado exitosamente", "foto_url": urlFoto})
 	})
 
-	// RUTA PUT: Actualizar el estado
+	// RUTA PUT: Actualizar estado desde el Admin
 	r.PUT("/api/reportes/:id/estado", func(c *gin.Context) {
 		id := c.Param("id")
 		var datos EstadoUpdate
@@ -274,13 +282,69 @@ func main() {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos"})
 			return
 		}
-		query := "UPDATE tbreportes SET estado = ? WHERE id_reportes = ?"
+		query := "UPDATE tbreportes SET estado = ?, fecha_actualizacion = NOW() WHERE id_reportes = ?"
 		_, err := db.Exec(query, datos.NuevoEstado, id)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"mensaje": "Estado actualizado correctamente"})
+	})
+
+	// RUTA POST: Seguimiento y evidencia fotográfica del brigadista en campo
+	r.POST("/api/reportes/:id/seguimiento", func(c *gin.Context) {
+		id := c.Param("id")
+		nuevoEstado := c.PostForm("nuevo_estado")
+		comentarioBrigada := c.PostForm("comentario_brigada")
+		brigadaNombre := c.PostForm("brigada_nombre")
+
+		if nuevoEstado == "" {
+			nuevoEstado = "En Proceso"
+		}
+		estadoCompuesto := nuevoEstado
+		if brigadaNombre != "" {
+			estadoCompuesto = nuevoEstado + " - " + brigadaNombre
+		}
+
+		urlEvidencia := ""
+		formFile, errFoto := c.FormFile("evidencia")
+		if errFoto == nil {
+			uploadedURL, errUp := subirACloudinary(formFile, "ecoradar_evidencias")
+			if errUp != nil {
+				log.Println("Error al subir evidencia a Cloudinary:", errUp)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "No se pudo subir la foto de evidencia"})
+				return
+			}
+			urlEvidencia = uploadedURL
+		}
+
+		var err error
+		if urlEvidencia != "" {
+			query := `
+				UPDATE tbreportes 
+				SET estado = ?, brigada_asignada = ?, comentario_brigada = ?, foto_evidencia = ?, fecha_actualizacion = NOW()
+				WHERE id_reportes = ?
+			`
+			_, err = db.Exec(query, estadoCompuesto, brigadaNombre, comentarioBrigada, urlEvidencia, id)
+		} else {
+			query := `
+				UPDATE tbreportes 
+				SET estado = ?, brigada_asignada = ?, comentario_brigada = ?, fecha_actualizacion = NOW()
+				WHERE id_reportes = ?
+			`
+			_, err = db.Exec(query, estadoCompuesto, brigadaNombre, comentarioBrigada, id)
+		}
+
+		if err != nil {
+			log.Println("Error actualizando seguimiento:", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al guardar seguimiento en MySQL"})
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"mensaje":        "Seguimiento y evidencia guardados correctamente",
+			"foto_evidencia": urlEvidencia,
+		})
 	})
 
 	// RUTA POST: Validar Login de Administrador
@@ -293,7 +357,6 @@ func main() {
 
 		var id int
 		var nombre string
-
 		query := "SELECT id_usuarios, usuarios_nombre FROM tbusuarios WHERE usuarios_correo = ? AND usuarios_contrasena = ?"
 
 		err := db.QueryRow(query, login.Correo, login.Contrasena).Scan(&id, &nombre)
@@ -315,28 +378,182 @@ func main() {
 	})
 
 	// ==========================================
-	// 4. NUEVAS RUTAS PANTALLAS ADMINISTRADOR
+	// 4. RUTAS DE BRIGADAS (ALTA, LOGIN, BAJA)
 	// ==========================================
 
-	// Obtener Brigadas
+	// Listar brigadas activas (o todas si ?incluir_bajas=true)
 	r.GET("/api/brigadas", func(c *gin.Context) {
-		rows, err := db.Query("SELECT id_brigada, nombre, especialidad, ubicacion_actual, tareas_activas, estado, color_borde FROM tbbrigadas")
+		incluirBajas := c.Query("incluir_bajas") == "true"
+		query := `
+			SELECT id, IFNULL(nombre,''), IFNULL(dependencia,'General'), IFNULL(especialidad,''),
+				   IFNULL(responsable,''), IFNULL(telefono,''), IFNULL(correo,''),
+				   IFNULL(ubicacion,'Base Central'), IFNULL(tareas,'0 reportes'), IFNULL(estado,'Disponible'),
+				   IFNULL(color,'#2d6a4f'), IFNULL(foto_brigadista,''), IFNULL(activo, 1),
+				   IFNULL(CAST(fecha_baja AS CHAR),''), IFNULL(motivo_baja,'')
+			FROM brigadas
+		`
+		if !incluirBajas {
+			query += " WHERE activo = 1"
+		}
+		query += " ORDER BY activo DESC, id DESC"
+
+		rows, err := db.Query(query)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
 		defer rows.Close()
+
 		var lista []Brigada
 		for rows.Next() {
 			var b Brigada
-			if err := rows.Scan(&b.ID, &b.Nombre, &b.Especialidad, &b.Ubicacion, &b.Tareas, &b.Estado, &b.Color); err == nil {
+			if err := rows.Scan(
+				&b.ID, &b.Nombre, &b.Dependencia, &b.Especialidad,
+				&b.Responsable, &b.Telefono, &b.Correo,
+				&b.Ubicacion, &b.Tareas, &b.Estado,
+				&b.Color, &b.FotoBrigadista, &b.Activo,
+				&b.FechaBaja, &b.MotivoBaja,
+			); err == nil {
 				lista = append(lista, b)
 			}
 		}
 		c.JSON(http.StatusOK, lista)
 	})
 
-	// Obtener Alertas
+	// Dar de alta una brigada con foto opcional
+	r.POST("/api/brigadas/registro", func(c *gin.Context) {
+		nombre := c.PostForm("nombre")
+		dependencia := c.PostForm("dependencia")
+		especialidad := c.PostForm("especialidad")
+		responsable := c.PostForm("responsable")
+		telefono := c.PostForm("telefono")
+		ubicacion := c.PostForm("ubicacion")
+		correo := c.PostForm("correo")
+		password := c.PostForm("password")
+
+		if nombre == "" || correo == "" || password == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": "Nombre, correo y contraseña obligatorios."})
+			return
+		}
+
+		var existe int
+		errCheck := db.QueryRow("SELECT COUNT(*) FROM brigadas WHERE correo = ?", correo).Scan(&existe)
+		if errCheck == nil && existe > 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": "Ese correo ya está registrado."})
+			return
+		}
+
+		urlFotoBrigadista := ""
+		formFile, errFoto := c.FormFile("foto_brigadista")
+		if errFoto == nil {
+			uploadedURL, errUp := subirACloudinary(formFile, "ecoradar_brigadas")
+			if errUp != nil {
+				log.Println("Error subiendo foto de brigadista:", errUp)
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": "No se pudo subir la foto del brigadista."})
+				return
+			}
+			urlFotoBrigadista = uploadedURL
+		}
+
+		passHash := hashPassword(password)
+		query := `
+			INSERT INTO brigadas (nombre, dependencia, especialidad, responsable, telefono, correo, password_hash, ubicacion, foto_brigadista, activo, estado)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Disponible')
+		`
+		res, err := db.Exec(query, nombre, dependencia, especialidad, responsable, telefono, correo, passHash, ubicacion, urlFotoBrigadista)
+		if err != nil {
+			log.Println("Error registrando brigada:", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": "Error al guardar la brigada en MySQL."})
+			return
+		}
+
+		idInsertado, _ := res.LastInsertId()
+		c.JSON(http.StatusOK, gin.H{
+			"mensaje":         "Brigada registrada correctamente",
+			"id":              idInsertado,
+			"foto_brigadista": urlFotoBrigadista,
+		})
+	})
+
+	// Iniciar sesión de brigada
+	r.POST("/api/brigadas/login", func(c *gin.Context) {
+		var creds BrigadaLoginInput
+		if err := c.ShouldBindJSON(&creds); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": "Datos inválidos."})
+			return
+		}
+
+		var b Brigada
+		var passHashDB string
+		query := `
+			SELECT id, IFNULL(nombre,''), IFNULL(dependencia,''), IFNULL(especialidad,''),
+				   IFNULL(responsable,''), IFNULL(telefono,''), IFNULL(correo,''),
+				   password_hash, IFNULL(ubicacion,''), IFNULL(estado,'Disponible'),
+				   IFNULL(foto_brigadista,''), IFNULL(activo, 1), IFNULL(motivo_baja,'')
+			FROM brigadas WHERE correo = ?
+		`
+		err := db.QueryRow(query, creds.Correo).Scan(
+			&b.ID, &b.Nombre, &b.Dependencia, &b.Especialidad,
+			&b.Responsable, &b.Telefono, &b.Correo,
+			&passHashDB, &b.Ubicacion, &b.Estado,
+			&b.FotoBrigadista, &b.Activo, &b.MotivoBaja,
+		)
+		if err != nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"detail": "Correo o contraseña incorrectos."})
+			return
+		}
+
+		if passHashDB != hashPassword(creds.Password) {
+			c.JSON(http.StatusUnauthorized, gin.H{"detail": "Correo o contraseña incorrectos."})
+			return
+		}
+
+		if b.Activo == 0 {
+			motivo := b.MotivoBaja
+			if motivo == "" {
+				motivo = "Sin motivo especificado"
+			}
+			c.JSON(http.StatusForbidden, gin.H{"detail": "Esta brigada fue dada de baja (" + motivo + ")."})
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"mensaje": "Acceso correcto",
+			"brigada": b,
+		})
+	})
+
+	// Dar de baja una brigada (Baja lógica)
+	r.PUT("/api/brigadas/:id/baja", func(c *gin.Context) {
+		id := c.Param("id")
+		var datos BajaBrigadaInput
+		if err := c.ShouldBindJSON(&datos); err != nil || datos.Motivo == "" {
+			datos.Motivo = "Baja operativa"
+		}
+
+		query := `
+			UPDATE brigadas 
+			SET activo = 0, estado = 'Dado de Baja', fecha_baja = NOW(), motivo_baja = ?
+			WHERE id = ?
+		`
+		res, err := db.Exec(query, datos.Motivo, id)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "No se pudo dar de baja la brigada."})
+			return
+		}
+		filas, _ := res.RowsAffected()
+		if filas == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Brigada no encontrada."})
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{"mensaje": "Brigada dada de baja correctamente"})
+	})
+
+	// ==========================================
+	// 5. RUTAS SECUNDARIAS ADMINISTRADOR
+	// ==========================================
+
 	r.GET("/api/alertas", func(c *gin.Context) {
 		rows, err := db.Query("SELECT id_alerta, titulo, descripcion, tipo FROM tbalertas ORDER BY fecha_generacion DESC")
 		if err != nil {
@@ -354,7 +571,6 @@ func main() {
 		c.JSON(http.StatusOK, lista)
 	})
 
-	// Obtener Zonas
 	r.GET("/api/zonas", func(c *gin.Context) {
 		rows, err := db.Query("SELECT id_zona, nombre, descripcion, estado_actual, color_alerta FROM tbzonas")
 		if err != nil {
@@ -372,7 +588,6 @@ func main() {
 		c.JSON(http.StatusOK, lista)
 	})
 
-	// Obtener Usuarios Administradores
 	r.GET("/api/usuarios", func(c *gin.Context) {
 		rows, err := db.Query("SELECT id_usuario, nombre, correo, rol, estado FROM tbusuarios_admin")
 		if err != nil {
@@ -389,21 +604,19 @@ func main() {
 		}
 		c.JSON(http.StatusOK, lista)
 	})
-	// RUTA DE IA: Generar análisis inteligente
+
 	r.POST("/api/ia/analisis", func(c *gin.Context) {
-		var data []Reporte // Recibimos la lista de reportes actuales
+		var data []Reporte
 		if err := c.ShouldBindJSON(&data); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos"})
 			return
 		}
 
-		// Convertimos los reportes a un texto simple para que la IA los lea
 		contexto := "Analiza estos reportes ciudadanos de Villahermosa y dime: 1. Patrón detectado. 2. Zona más crítica. 3. Una recomendación estratégica:\n"
 		for _, r := range data {
 			contexto += "- " + r.Categoria + ": " + r.Descripcion + " en " + r.Titulo + "\n"
 		}
 
-		// Configuración de la petición a Google Gemini
 		apiKey := os.Getenv("GEMINI_API_KEY")
 		urlIA := "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + apiKey
 
@@ -413,7 +626,7 @@ func main() {
 					"parts": []map[string]string{
 						{"text": contexto},
 					},
-				}, //
+				},
 			},
 		}
 
@@ -431,14 +644,11 @@ func main() {
 		c.JSON(http.StatusOK, result)
 	})
 
-	log.Println("✅ Servidor corriendo de forma exitosa en https://ecoradar-api.onrender.com")
+	log.Println("Servidor corriendo en https://ecoradar-api.onrender.com")
 
-	// Si Render.com pasa un puerto (ej. process.env.PORT), es recomendable leerlo.
-	// Por ahora mantengo el 8080 que tenías originalmente.
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 	r.Run(":" + port)
-
 }
