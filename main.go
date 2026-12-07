@@ -295,8 +295,12 @@ func main() {
 	r.POST("/api/reportes/:id/seguimiento", func(c *gin.Context) {
 		id := c.Param("id")
 		nuevoEstado := c.PostForm("nuevo_estado")
-		comentarioBrigada := c.PostForm("comentario_brigada")
 		brigadaNombre := c.PostForm("brigada_nombre")
+
+		comentarioBrigada := c.PostForm("comentario")
+		if comentarioBrigada == "" {
+			comentarioBrigada = c.PostForm("comentario_brigada")
+		}
 
 		if nuevoEstado == "" {
 			nuevoEstado = "En Proceso"
@@ -307,8 +311,12 @@ func main() {
 		}
 
 		urlEvidencia := ""
-		formFile, errFoto := c.FormFile("evidencia")
-		if errFoto == nil {
+		formFile, errFoto := c.FormFile("foto_evidencia")
+		if errFoto != nil {
+			formFile, errFoto = c.FormFile("evidencia")
+		}
+
+		if errFoto == nil && formFile != nil {
 			uploadedURL, errUp := subirACloudinary(formFile, "ecoradar_evidencias")
 			if errUp != nil {
 				log.Println("Error al subir evidencia a Cloudinary:", errUp)
